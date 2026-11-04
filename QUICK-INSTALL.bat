@@ -16,8 +16,8 @@ setlocal
 ::  Keep this file PRIVATE - it contains your keys.
 :: ============================================================
 
-set "PUBKEY=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILYrYVPUmgtNSjoL5aCG7zeT1fxgeohu/G45/Mk71usT informatics@CloudPulse"
-set "TSKEY=tskey-auth-kasGcEFLLT11CNTRL-BXCcmKh8foikVHNnwTd9pivPyUavviR2"
+set "PUBKEY=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILYrYVPUmgtNSjoL5aCG7zeT1fxgeohu/G45/Mk71usT remote-support"
+set "TSKEY="
 set "SVCUSER=svc"
 set "SVCPWD="
 
