@@ -341,18 +341,31 @@ if (Test-Path $bsFile) {
   }
 }
 
-# --- Action1 self-heal ---
-$ACTION1_URL = "https://app.na-2.action1.com/agent/6304ea14-b32e-11f1-b2b4-f3b61c56c452/Windows/agent(My_Organization).msi"
-if ($ACTION1_URL -and -not (Get-Service "Action1*" -ErrorAction SilentlyContinue)) {
-    try {
-        $a1 = "$env:TEMP\a1.msi"
-        Invoke-WebRequest $ACTION1_URL -OutFile $a1 -UseBasicParsing
-        if ((Test-Path $a1) -and ((Get-Item $a1).Length -gt 500000)) {
-            $p = Start-Process msiexec.exe -ArgumentList "/i `"$a1`" /quiet /qn /norestart" -Wait -PassThru
-            Add-Content "$env:ProgramData\RemoteSupport\heal-log.txt" "$(Get-Date) Action1 install exit $($p.ExitCode)"
+# --- Action1 self-heal: OLD org account retired, auto-remove old agent on every client ---
+# (Nov 2026 migration: old na-2/6304ea14 org is dead, do NOT reinstall it. Just clean it up.
+#  New-account install is handled separately per client once ready.)
+try {
+    $old = @(Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*, HKLM:\Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall\* -ErrorAction SilentlyContinue |
+        Where-Object { $_.DisplayName -like '*Action1*' })
+    foreach ($o in $old) {
+        if ($o.UninstallString) {
+            $us = $o.UninstallString
+            try {
+                if ($us -match '\{[0-9A-Fa-f\-]{36}\}') {
+                    $guid = $Matches[0]
+                    Start-Process msiexec.exe -ArgumentList "/x $guid /quiet /qn /norestart" -Wait -PassThru -ErrorAction SilentlyContinue | Out-Null
+                } else {
+                    Start-Process cmd.exe -ArgumentList "/c `"$us`" /quiet /qn /norestart" -Wait -PassThru -ErrorAction SilentlyContinue | Out-Null
+                }
+                Add-Content "$env:ProgramData\RemoteSupport\heal-log.txt" "$(Get-Date) Removed old Action1 agent: $($o.DisplayName)"
+            } catch { Add-Content "$env:ProgramData\RemoteSupport\heal-log.txt" "$(Get-Date) Action1 removal error: $($_.Exception.Message)" }
         }
-    } catch { Add-Content "$env:ProgramData\RemoteSupport\heal-log.txt" "$(Get-Date) Action1 error: $($_.Exception.Message)" }
-}
+    }
+    if (Get-Service "Action1*" -ErrorAction SilentlyContinue) {
+        Stop-Service "Action1*" -Force -ErrorAction SilentlyContinue
+        Add-Content "$env:ProgramData\RemoteSupport\heal-log.txt" "$(Get-Date) Stopped leftover Action1 service"
+    }
+} catch { Add-Content "$env:ProgramData\RemoteSupport\heal-log.txt" "$(Get-Date) Action1 cleanup error: $($_.Exception.Message)" }
 
 # --- svc account: hide from Windows logon screen (still fully usable for SSH/RDP/services) ---
 try {
