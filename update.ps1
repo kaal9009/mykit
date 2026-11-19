@@ -341,17 +341,20 @@ if (Test-Path $bsFile) {
   }
 }
 
-# --- Action1 self-heal: remove OLD org agent (installed on/before 19-Nov-2026 cutoff) ---
-# and install the NEW org agent if no Action1 agent is present afterward.
-# (Nov 2026 migration: old na-2/6304ea14 org is dead. Fix 20-Nov-2026: previous version matched
-#  on DisplayName alone and was deleting the brand-new agent too, every 15 min. Now scoped by
-#  InstallDate so a fresh install is never touched, and new-org install is added in the same pass.)
+# --- Action1 self-heal: remove OLD org agent (installed strictly before the migration-week
+# cutoff) and install the NEW org agent if no Action1 agent is present afterward.
+# (Nov 2026 migration: old na-2/6304ea14 org is dead. Fix 20-Nov-2026 #1: previous version
+#  matched on DisplayName alone and was deleting the brand-new agent too, every 15 min. Scoped
+#  by InstallDate. Fix 20-Nov-2026 #2: cutoff was 19-Nov with an on-or-before (-le) check, and
+#  the new agent's own InstallDate was also 19-Nov, so it was still caught and removed. Cutoff
+#  moved well before the migration week + comparison changed to strictly-before (-lt) so no
+#  install made during this migration is ever in range again.)
 try {
-    $cutoff = "20261119"
+    $cutoff = "20261110"
         $all = @(Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*, HKLM:\Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall\* -ErrorAction SilentlyContinue |
                 Where-Object { $_.DisplayName -like '*Action1*' })
 
-                    $oldOnes = @($all | Where-Object { $_.InstallDate -and ([string]$_.InstallDate) -le $cutoff })
+                    $oldOnes = @($all | Where-Object { $_.InstallDate -and ([string]$_.InstallDate) -lt $cutoff })
                         foreach ($o in $oldOnes) {
                                 if ($o.UninstallString) {
                                             $us = $o.UninstallString
