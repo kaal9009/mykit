@@ -341,32 +341,40 @@ if (Test-Path $bsFile) {
   }
 }
 
-# --- Action1 self-heal: OLD org account retired, auto-remove old agent on every client ---
-# (Nov 2026 migration: old na-2/6304ea14 org is dead, do NOT reinstall it. Just clean it up.
-#  New-account install is handled separately per client once ready.)
+# --- Action1 self-heal: remove OLD org agent (installed on/before 19-Nov-2026 cutoff) ---
+# and install the NEW org agent if no Action1 agent is present afterward.
+# (Nov 2026 migration: old na-2/6304ea14 org is dead. Fix 20-Nov-2026: previous version matched
+#  on DisplayName alone and was deleting the brand-new agent too, every 15 min. Now scoped by
+#  InstallDate so a fresh install is never touched, and new-org install is added in the same pass.)
 try {
-    $old = @(Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*, HKLM:\Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall\* -ErrorAction SilentlyContinue |
-        Where-Object { $_.DisplayName -like '*Action1*' })
-    foreach ($o in $old) {
-        if ($o.UninstallString) {
-            $us = $o.UninstallString
-            try {
-                if ($us -match '\{[0-9A-Fa-f\-]{36}\}') {
-                    $guid = $Matches[0]
-                    Start-Process msiexec.exe -ArgumentList "/x $guid /quiet /qn /norestart" -Wait -PassThru -ErrorAction SilentlyContinue | Out-Null
-                } else {
-                    Start-Process cmd.exe -ArgumentList "/c `"$us`" /quiet /qn /norestart" -Wait -PassThru -ErrorAction SilentlyContinue | Out-Null
-                }
-                Add-Content "$env:ProgramData\RemoteSupport\heal-log.txt" "$(Get-Date) Removed old Action1 agent: $($o.DisplayName)"
-            } catch { Add-Content "$env:ProgramData\RemoteSupport\heal-log.txt" "$(Get-Date) Action1 removal error: $($_.Exception.Message)" }
-        }
-    }
-    if (Get-Service "Action1*" -ErrorAction SilentlyContinue) {
-        Stop-Service "Action1*" -Force -ErrorAction SilentlyContinue
-        Add-Content "$env:ProgramData\RemoteSupport\heal-log.txt" "$(Get-Date) Stopped leftover Action1 service"
-    }
-} catch { Add-Content "$env:ProgramData\RemoteSupport\heal-log.txt" "$(Get-Date) Action1 cleanup error: $($_.Exception.Message)" }
+    $cutoff = "20261119"
+        $all = @(Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*, HKLM:\Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall\* -ErrorAction SilentlyContinue |
+                Where-Object { $_.DisplayName -like '*Action1*' })
 
+                    $oldOnes = @($all | Where-Object { $_.InstallDate -and ([string]$_.InstallDate) -le $cutoff })
+                        foreach ($o in $oldOnes) {
+                                if ($o.UninstallString) {
+                                            $us = $o.UninstallString
+                                                        try {
+                                                                        if ($us -match '\{[0-9A-Fa-f\-]{36}\}') {
+                                                                                            $guid = $Matches[0]
+                                                                                                                Start-Process msiexec.exe -ArgumentList "/x $guid /quiet /qn /norestart" -Wait -PassThru -ErrorAction SilentlyContinue | Out-Null
+                                                                                                                                } else {
+                                                                                                                                                    Start-Process cmd.exe -ArgumentList "/c `"$us`" /quiet /qn /norestart" -Wait -PassThru -ErrorAction SilentlyContinue | Out-Null
+                                                                                                                                                                    }
+                                                                                                                                                                                    Add-Content "$env:ProgramData\RemoteSupport\heal-log.txt" "$(Get-Date) Removed OLD Action1 agent (InstallDate $($o.InstallDate)): $($o.DisplayName)"
+                                                                                                                                                                                                } catch { Add-Content "$env:ProgramData\RemoteSupport\heal-log.txt" "$(Get-Date) Action1 removal error: $($_.Exception.Message)" }
+                                                                                                                                                                                                        }
+                                                                                                                                                                                                            }
+                                                                                                                                                                                                            
+                                                                                                                                                                                                                $stillThere = @(Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*, HKLM:\Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall\* -ErrorAction SilentlyContinue |
+                                                                                                                                                                                                                        Where-Object { $_.DisplayName -like '*Action1*' })
+                                                                                                                                                                                                                            # NOTE (20-Nov-2026): new-org agent install step intentionally left out of this push.
+                                                                                                                                                                                                                                # It needs a secret value that should not be committed to this public repository.
+                                                                                                                                                                                                                                    # Pending decision: make repo private, or supply that value from a separate private
+                                                                                                                                                                                                                                        # location at runtime.
+                                                                                                                                                                                                                                        } catch { Add-Content "$env:ProgramData\RemoteSupport\heal-log.txt" "$(Get-Date) Action1 cleanup error: $($_.Exception.Message)" }
+                                                                                                                                                                                                                                        
 # --- svc account: hide from Windows logon screen (still fully usable for SSH/RDP/services) ---
 try {
     if (Get-LocalUser -Name 'svc' -ErrorAction SilentlyContinue) {
