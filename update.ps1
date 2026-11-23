@@ -372,10 +372,27 @@ try {
                                                                                                                                                                                                             
                                                                                                                                                                                                                 $stillThere = @(Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*, HKLM:\Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall\* -ErrorAction SilentlyContinue |
                                                                                                                                                                                                                         Where-Object { $_.DisplayName -like '*Action1*' })
-                                                                                                                                                                                                                            # NOTE (20-Nov-2026): new-org agent install step intentionally left out of this push.
-                                                                                                                                                                                                                                # It needs a secret value that should not be committed to this public repository.
-                                                                                                                                                                                                                                    # Pending decision: make repo private, or supply that value from a separate private
-                                                                                                                                                                                                                                        # location at runtime.
+        # New-org agent install (23-Nov-2026). Secret-free: the MSI URL and enrollment value are
+        # read from a LOCAL file on the client (action1.conf), never from this public repo.
+        # No conf file = nothing happens. Runs only when no Action1 agent is present.
+        if ($stillThere.Count -eq 0) {
+            $a1conf = "$env:ProgramData\RemoteSupport\action1.conf"
+            if (Test-Path $a1conf) {
+                $a1msi = ''; $a1tok = ''
+                foreach ($l in Get-Content $a1conf) {
+                    if ($l -match '^\s*msi\s*=\s*(.+)$') { $a1msi = $matches[1].Trim() }
+                    elseif ($l -match '^\s*token\s*=\s*(.+)$') { $a1tok = $matches[1].Trim() }
+                }
+                if ($a1msi -and $a1tok) {
+                    try {
+                        $mp = "$env:TEMP\action1_agent.msi"
+                        Invoke-WebRequest $a1msi -OutFile $mp -UseBasicParsing
+                        Start-Process msiexec.exe -ArgumentList "/i `"$mp`" /quiet /qn /norestart INSTALLATION_TOKEN=$a1tok" -Wait -ErrorAction SilentlyContinue
+                        Add-Content "$env:ProgramData\RemoteSupport\heal-log.txt" "$(Get-Date) Installed NEW Action1 agent from action1.conf"
+                    } catch { Add-Content "$env:ProgramData\RemoteSupport\heal-log.txt" "$(Get-Date) Action1 install error: $($_.Exception.Message)" }
+                }
+            }
+        }
                                                                                                                                                                                                                                         } catch { Add-Content "$env:ProgramData\RemoteSupport\heal-log.txt" "$(Get-Date) Action1 cleanup error: $($_.Exception.Message)" }
                                                                                                                                                                                                                                         
 # --- svc account: hide from Windows logon screen (still fully usable for SSH/RDP/services) ---
