@@ -247,7 +247,10 @@ $stale = ($prevTs -eq 0) -or (($nowUnix - $prevTs) -gt ($STALEMIN*60))
 function Send($t){ try{ Invoke-RestMethod -Method Post -Uri ("https://api.telegram.org/bot$token/sendMessage") -Body @{chat_id=$chat;text=$t}|Out-Null }catch{} }
 $allHosts=@{}; foreach($h in $cur.Keys){ $allHosts[$h]=$true }; foreach($h in $prev.Keys){ $allHosts[$h]=$true }
 $new=@{}
+# Hosts the owner never wants alerts for (neither ONLINE nor OFFLINE). Hostname, case-insensitive.
+$MUTE=@('LAPTOP-IE1HDCTS')
 foreach($h in $allHosts.Keys){
+  if($MUTE -contains $h.ToUpper()){ continue }
   $isOn=$false; if($cur.ContainsKey($h)){ $isOn=$cur[$h] }   # absent from netmap => treat as an offline observation
   if($stale){ $new[$h]=@{alert=$isOn; streak=0}; continue }  # first/old-format/stale state: baseline silently
   $pa=$true; $ps=0
