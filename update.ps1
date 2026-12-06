@@ -208,27 +208,61 @@ function Nm($h){ if($h -and $names.ContainsKey($h.ToUpper())){ return $names[$h.
 $ts=@('C:\Program Files\Tailscale\tailscale.exe','C:\Program Files (x86)\Tailscale IPN\tailscale.exe')|?{Test-Path $_}|Select-Object -First 1
 if(-not $ts){ exit }
 $selfIp=(& $ts ip -4 2>$null | Select-Object -First 1)
+if(-not $selfIp){ exit }
 $j=& $ts status --json | ConvertFrom-Json
-$nodes=@();$peers=@{}
-# Reporter election is based on ALL known peers (online or offline), NOT just
-# currently-online ones. Electing from only the online set makes the "reporter"
-# role jump between different machines as peers flap online/offline - and since
-# each machine keeps its OWN local tg-state.txt, a role-switch compares against
-# a different (stale) history and fires false ONLINE/OFFLINE alerts even when
-# nothing really changed. Using the full peer set keeps the reporter fixed to
-# one machine (whoever has the lowest Tailscale IP tailnet-wide) regardless of
-# who else is flapping.
-foreach($p in $j.Peer.PSObject.Properties.Value){ $peers[$p.HostName]=[bool]$p.Online; if($p.TailscaleIPs){ $nodes+=$p.TailscaleIPs[0] } }
-$nodes+=$selfIp
-$reporter=($nodes | Sort-Object | Select-Object -First 1)
-if($selfIp -ne $reporter){ exit }
+if(-not $j){ exit }
+# Numeric (not string) IP ordering, so 100.64.x sorts below 100.102.x correctly.
+function IpKey($ip){ try{ ($ip.Split('.')|ForEach-Object{ '{0:000}' -f [int]$_ }) -join '.' }catch{ $ip } }
+# Build current ONLINE map keyed by hostname. A host is ONLINE if its node
+# reports Online OR it was LastSeen within 10 min (covers idle-but-up peers
+# whose direct link is momentarily down - Tailscale's per-peer Online flag can
+# read false for them even though control still shows the node connected, which
+# is exactly what produced the false "OFFLINE" storm before). Same hostname seen
+# on two nodes (e.g. a re-enrolled client) counts online if ANY copy is online.
+$cur=@{}; $onlineIps=@()
+foreach($p in $j.Peer.PSObject.Properties.Value){
+  $h=$p.HostName; if(-not $h){ continue }
+  $isOn=[bool]$p.Online
+  if(-not $isOn -and $p.LastSeen){ try{ if(((Get-Date).ToUniversalTime() - ([DateTime]$p.LastSeen).ToUniversalTime()).TotalMinutes -lt 10){ $isOn=$true } }catch{} }
+  if($cur.ContainsKey($h)){ $cur[$h]=($cur[$h] -or $isOn) } else { $cur[$h]=$isOn }
+  if($isOn -and $p.TailscaleIPs){ $onlineIps+=$p.TailscaleIPs[0] }
+}
+$onlineIps+=$selfIp
+# Reporter = the ONLINE node with the lowest IP. Electing only among online
+# nodes means an offline low-IP machine can never "win" the role and silence
+# all reporting; a stable single reporter avoids the cross-machine state clashes
+# the old string-sort-over-all-peers election caused.
+$reporter=($onlineIps | Sort-Object { IpKey $_ } | Select-Object -First 1)
+if((IpKey $selfIp) -ne (IpKey $reporter)){ exit }
 $state=Join-Path $dir 'tg-state.txt'
-$prev=@{};$first=-not(Test-Path $state)
-if(-not $first){ foreach($l in Get-Content $state){ if($l -match '^(.*)=(0|1)$'){ $prev[$matches[1]]=($matches[2] -eq '1') } } }
+$DEBOUNCE=3   # consecutive offline cycles (task runs every 2 min) before an OFFLINE alert
+$STALEMIN=10  # if local state is older than this, re-baseline silently instead of alerting
+# State lines: "HOST|alerted(0/1)|offlinestreak", plus a leading "#ts=<unixUTC>".
+# alerted=1 means "treated online" (will fire OFFLINE when it drops); 0 means an
+# OFFLINE was already sent (won't re-fire until it comes back ONLINE).
+$prev=@{}; $prevTs=0
+if(Test-Path $state){ foreach($l in Get-Content $state){ if($l -match '^#ts=(\d+)$'){ $prevTs=[int64]$matches[1] } elseif($l -match '^(.*)\|(0|1)\|(\d+)$'){ $prev[$matches[1]]=@{alert=($matches[2] -eq '1'); streak=[int]$matches[3]} } } }
+$nowUnix=[int64]([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
+$stale = ($prevTs -eq 0) -or (($nowUnix - $prevTs) -gt ($STALEMIN*60))
 function Send($t){ try{ Invoke-RestMethod -Method Post -Uri ("https://api.telegram.org/bot$token/sendMessage") -Body @{chat_id=$chat;text=$t}|Out-Null }catch{} }
-foreach($h in $peers.Keys){ if($first){ continue } $was=$false; if($prev.ContainsKey($h)){ $was=$prev[$h] } if($was -ne $peers[$h]){ if($peers[$h]){ Send ("ONLINE  - " + (Nm $h)) } else { Send ("OFFLINE - " + (Nm $h)) } } }
-foreach($h in $prev.Keys){ if(-not $peers.ContainsKey($h) -and $prev[$h]){ Send ("OFFLINE - " + (Nm $h)) } }
-($peers.GetEnumerator()|ForEach-Object{ $_.Key+'='+([int][bool]$_.Value) })|Set-Content $state -Encoding utf8
+$allHosts=@{}; foreach($h in $cur.Keys){ $allHosts[$h]=$true }; foreach($h in $prev.Keys){ $allHosts[$h]=$true }
+$new=@{}
+foreach($h in $allHosts.Keys){
+  $isOn=$false; if($cur.ContainsKey($h)){ $isOn=$cur[$h] }   # absent from netmap => treat as an offline observation
+  if($stale){ $new[$h]=@{alert=$isOn; streak=0}; continue }  # first/old-format/stale state: baseline silently
+  $pa=$true; $ps=0
+  if($prev.ContainsKey($h)){ $pa=$prev[$h].alert; $ps=$prev[$h].streak }
+  if($isOn){
+    if(-not $pa){ Send ("ONLINE  - " + (Nm $h)) }
+    $new[$h]=@{alert=$true; streak=0}
+  } else {
+    $ns=$ps+1
+    if($pa -and ($ns -ge $DEBOUNCE)){ Send ("OFFLINE - " + (Nm $h)); $new[$h]=@{alert=$false; streak=$ns} }
+    else { $new[$h]=@{alert=$pa; streak=$ns} }
+  }
+}
+$lines=@("#ts=$nowUnix"); foreach($h in $new.Keys){ $lines+=("{0}|{1}|{2}" -f $h, ([int][bool]$new[$h].alert), $new[$h].streak) }
+$tmp="$state.tmp"; Set-Content $tmp $lines -Encoding utf8; Move-Item -Force $tmp $state
 '@
   Set-Content (Join-Path $dir 'tg-watch.ps1') $w -Encoding utf8
   schtasks /create /tn "RemoteSupportTG" /tr ("powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File " + (Join-Path $dir 'tg-watch.ps1')) /sc minute /mo 2 /ru SYSTEM /rl HIGHEST /f | Out-Null
